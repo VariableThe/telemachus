@@ -103,7 +103,7 @@ class ClientMockSeamTest(unittest.TestCase):
             # Capabilities go out as one buffer: 9 before 8, then 12.
             self.assertEqual(bytes(wire[:3]), bytes((9, 8, 12)))
 
-            worker = threading.Thread(target=client.run, daemon=True)
+            worker = threading.Thread(target=client.run_supervisor, daemon=True)
             worker.start()
 
             self.assertTrue(
@@ -128,7 +128,7 @@ class ClientMockSeamTest(unittest.TestCase):
             )
             self.assertIn(("TestModel", 60), server.stats["device_infos"])
 
-            self.assertGreaterEqual(server.stats["connected_events"], 1)
+            self.assertEqual(server.stats["connected_events"], 1)
 
             client.send_ping()
             self.assertTrue(

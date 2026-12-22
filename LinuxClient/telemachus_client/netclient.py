@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import logging
 import random
+import re
 import socket
+import subprocess
 import threading
 import time
 from typing import Callable, Optional, Tuple
@@ -86,8 +88,12 @@ class StreamClient:
         on_stats: Optional[OnStats] = None,
         on_shutdown: Optional[OnShutdown] = None,
         on_state: Optional[OnState] = None,
+        *,
+        ssh_host: Optional[str] = None,
     ) -> None:
         self._cfg = cfg
+        self._ssh_host = ssh_host
+        self._ssh: Optional[subprocess.Popen] = None
         self._on_display = on_display
         self._on_frame = on_frame
         self._on_codec = on_codec
@@ -125,54 +131,78 @@ class StreamClient:
 
     # -- connection -----------------------------------------------------
 
-    def connect(self) -> None:
-        """Open TCP, set TCP_NODELAY, and run the wireless handshake.
+    def _open_socket(self) -> socket.socket:
+        if self._ssh_host is None:
+            sock = socket.create_connection(
+                (self._cfg.host, self._cfg.port), CONNECT_TIMEOUT_S
+            )
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                log.debug("TCP_NODELAY unavailable", exc_info=True)
+            return sock
 
-        The handshake is skipped when ``cfg.token`` is empty (USB/loopback
-        mode, where the host admits loopback clients without authentication).
-        Raises :class:`TokenRejectedError` on status 1 and
-        :class:`ProtocolError` on statuses 2/3 or any transport failure.
-        """
+        # Only the explicit CLI argument can select a trusted SSH alias.
+        # Never treat an address from the QR code as SSH configuration.
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", self._ssh_host):
+            raise ProtocolError("expected an OpenSSH host alias")
+        local, child = socket.socketpair()
+        try:
+            with child:
+                self._ssh = subprocess.Popen(
+                    ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+                     "-oConnectTimeout=5", "-oServerAliveInterval=5",
+                     "-oServerAliveCountMax=3", "-oControlMaster=no",
+                     "-oControlPath=none", "-oForkAfterAuthentication=no",
+                     "-W", f"127.0.0.1:{self._cfg.port}", self._ssh_host],
+                    stdin=child, stdout=child,
+                )
+        except BaseException:
+            local.close()
+            raise
+        return local
+
+    def _stop_ssh(self) -> None:
+        child, self._ssh = self._ssh, None
+        if child is not None:
+            child.terminate()
+            try:
+                child.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+    def connect(self) -> None:
+        """Open the selected transport and authenticate without fallback."""
         if self._connected:
             raise ProtocolError("already connected")
-        self._closed = False
+        if self._closed:
+            raise ProtocolError("client closed")
         self._graceful_shutdown = False
-
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except OSError:
-            log.debug("TCP_NODELAY unavailable", exc_info=True)
-        sock.settimeout(CONNECT_TIMEOUT_S)
-        try:
-            sock.connect((self._cfg.host, self._cfg.port))
+            sock = self._open_socket()
         except OSError as exc:
-            sock.close()
-            raise ProtocolError(
-                f"cannot reach {self._cfg.host}:{self._cfg.port}: {exc}"
-            ) from exc
-
-        if self._cfg.token:
-            if len(self._cfg.token) != 32:
-                sock.close()
-                raise ProtocolError(
-                    f"token must be 32 bytes, got {len(self._cfg.token)}"
-                )
-            try:
+            raise ProtocolError(f"transport setup failed: {exc}") from exc
+        try:
+            sock.settimeout(CONNECT_TIMEOUT_S)
+            if self._cfg.token:
+                if len(self._cfg.token) != 32:
+                    raise ProtocolError("token must be 32 bytes")
                 sock.sendall(encode_handshake(self._cfg.token, self._cfg.name))
-                raw = _recvn(sock, 5)
-            except OSError as exc:
-                sock.close()
+                status = parse_handshake_response(_recvn(sock, 5))
+                if status is HandshakeStatus.INVALID_TOKEN:
+                    raise TokenRejectedError("host rejected the bearer token")
+                if status is not HandshakeStatus.OK:
+                    raise ProtocolError(f"handshake failed: {status.name}")
+            sock.settimeout(RECV_TIMEOUT_S)
+            if self._closed:
+                raise ProtocolError("client closed during connect")
+        except BaseException as exc:
+            sock.close()
+            self._stop_ssh()
+            if isinstance(exc, OSError):
                 raise ProtocolError(f"handshake I/O failed: {exc}") from exc
-            status = parse_handshake_response(raw)
-            if status is HandshakeStatus.INVALID_TOKEN:
-                sock.close()
-                raise TokenRejectedError("host rejected the bearer token")
-            if status is not HandshakeStatus.OK:
-                sock.close()
-                raise ProtocolError(f"handshake failed: {status.name}")
-
-        sock.settimeout(RECV_TIMEOUT_S)
+            raise
         self._sock = sock
         self._connected = True
         self._device_info_sent = False
@@ -261,7 +291,12 @@ class StreamClient:
             try:
                 sock.sendall(data)
             except OSError:
-                log.debug("send failed; run loop will observe EOF", exc_info=True)
+                # A partial write invalidates framing. Wake recv immediately.
+                log.debug("send failed; reconnecting", exc_info=True)
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
     # -- dispatch loop --------------------------------------------------
 
@@ -366,6 +401,7 @@ class StreamClient:
                 sock.close()
             except OSError:
                 pass
+        self._stop_ssh()
         if was_connected:
             self._fire(self._on_state, False)
 
@@ -392,11 +428,12 @@ class StreamClient:
         fighting a second client and backs off the full 10 s; a session
         living 30 s or more resets the progression.
         """
-        self._stop.clear()
         backoff_idx = 0
-        while not self._stop.is_set():
+        while self.connected or not self._stop.is_set():
             try:
-                self.connect()
+                if not self.connected:
+                    self.connect()
+                    self.send_capabilities(*self._caps)
             except TokenRejectedError:
                 self._fire(self._on_state, False)
                 raise
@@ -405,8 +442,6 @@ class StreamClient:
                 self._fire(self._on_state, False)
                 backoff_idx = self._sleep_backoff(backoff_idx)
                 continue
-            supports_metadata, avc_only, device_info = self._caps
-            self.send_capabilities(supports_metadata, avc_only, device_info)
             started_ns = time.monotonic_ns()
             self.run()
             if self._graceful_shutdown or self._stop.is_set():

@@ -23,6 +23,28 @@ Mac-side steps:
 4. On this machine, pair with `--qr` (below). Anyone holding that URI holds
    the credential until the token is reset on the Mac.
 
+## Encrypted wireless on Linux (optional)
+
+Direct TCP authenticates with a token but **does not encrypt** the stream.
+If you already have OpenSSH access to the Mac, use a verified SSH alias:
+
+1. Configure an OpenSSH host alias such as `studio-mac` for your Mac, with
+   key-based login and TCP forwarding permitted. Verify the Mac's host key
+   independently before trusting it; check that
+   `ssh -oBatchMode=yes -oStrictHostKeyChecking=yes studio-mac true` succeeds.
+2. Keep the Mac in Wireless mode. Set the matching token and port in your
+   private client config (see below).
+3. Run `./telemachus-linux --ssh studio-mac` **on every launch**, including
+   in any service command. The option is not saved. Omitting it selects
+   unencrypted TCP.
+
+OpenSSH forwards to the Mac's loopback address at the configured stream
+port. The alias replaces the QR/config host, not the token or port.
+No local TCP port is opened. Reconnects use SSH again; an SSH failure
+never falls back to direct TCP. This protects only the selected Linux
+connection. The Mac's regular wireless listener is still available, so
+restrict access to trusted networks. Android is unchanged.
+
 ## Install
 
 ```bash
@@ -52,8 +74,19 @@ One-shot pairing from the Mac QR code:
 ./telemachus-linux --qr 'telemachus://192.168.1.50:54321?t=...&name=mac'
 ```
 
-The token is saved to the config file at `~/.config/telemachus/client.conf`
-(token file mode `0600`). Later runs reuse it:
+The QR option is for this invocation only. To avoid putting a secret in
+shell history or process arguments, create `~/.config/telemachus/client.conf`
+with permissions `0600` before entering your values. Example for SSH
+(the host is not used with `--ssh`; specify the real address for direct TCP):
+
+```ini
+[client]
+host = 127.0.0.1
+port = 54321
+token = REPLACE_WITH_THE_QR_T_VALUE
+```
+
+For direct TCP with an existing config:
 
 ```bash
 ./telemachus-linux
@@ -66,8 +99,8 @@ host/port/token/name the CLI did not set explicitly.
 ## Running
 
 ```bash
-./telemachus-linux --qr 'telemachus://...'      # first run (pairs + connects)
-./telemachus-linux                              # later runs (uses saved config)
+./telemachus-linux --qr 'telemachus://...'      # one-shot direct TCP
+./telemachus-linux                              # direct TCP (uses config)
 ./telemachus-linux --display HP                 # force the external HP panel
 ./telemachus-linux --display 1920x1080@60      # same, by mode
 ./telemachus-linux --display 1                  # same, by SDL index
@@ -122,13 +155,13 @@ so no SDL_ttf dependency is needed.
 - **No display config.** The client waits ~15 s for the first display-config
   message; firewall rules or connecting while the Mac streams over USB
   (loopback-only) are the common causes.
-- **Plaintext.** The token and the video travel unencrypted; use a trusted
+- **Direct TCP only.** The token and the video travel unencrypted; use a trusted
   LAN or a direct Ethernet cable, never port-forward the listener.
 
 ## Explicit limitations (v1)
 
 - No keyboard forwarding (no wire message for it).
 - No audio forwarding.
-- Plaintext token + video: trusted LAN / direct Ethernet only.
+- Direct TCP (without `--ssh`) carries plaintext token + video: trusted LAN / direct Ethernet only.
 - `rotation != 0` is best-effort (ffmpeg transpose + a warning in the log).
 - Single active client: connecting a second client evicts the first.
