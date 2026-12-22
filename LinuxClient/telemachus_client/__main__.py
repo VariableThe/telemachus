@@ -39,6 +39,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--qr", default=None,
                    help="telemachus://HOST:PORT?t=TOKEN&name=NAME pairing URI from the Mac")
+    p.add_argument("--ssh", metavar="ALIAS",
+                   help="Use verified OpenSSH forwarding to the Mac instead of direct TCP")
     p.add_argument("--host", default=None, help="Mac host address")
     p.add_argument("--port", type=int, default=None, help=f"Mac port (default {DEFAULT_PORT})")
     p.add_argument("--token-b64url", default=None,
@@ -452,19 +454,17 @@ def run_client(args: argparse.Namespace, cfg: ResolvedConfig) -> int:
     disp.on_touch = on_touch if cfg.input_enabled else None
 
     client: Any = StreamClient(
-        client_cfg,
+        client_cfg, ssh_host=args.ssh,
         on_display=on_display, on_frame=on_frame, on_codec=on_codec,
         on_rtt=on_rtt, on_stats=on_stats, on_shutdown=on_shutdown,
         on_state=on_state,
     )
     client_holder["client"] = client
 
-    # Fail fast on a bad token/host with a clear message, using a throwaway
-    # probe: the supervisor thread below owns the real client's connection
-    # lifecycle, and connect() on an already-connected client raises.
-    probe: Any = StreamClient(client_cfg)
+    # Keep the authenticated connection. A throwaway probe takes over
+    # the display and forces another handshake on every startup.
     try:
-        probe.connect()
+        client.connect()
     except Exception as exc:
         # TokenRejectedError / ProtocolError are defined by the protocol
         # worker; match by name so this file need not import them eagerly.
@@ -476,11 +476,6 @@ def run_client(args: argparse.Namespace, cfg: ResolvedConfig) -> int:
                 "with --qr."
             ) from exc
         raise SystemExit(f"ERROR: connect failed: {exc}") from exc
-    finally:
-        try:
-            probe.close()
-        except Exception:
-            pass
     try:
         client.send_capabilities(supports_metadata=True, avc_only=False,
                                  device_info=None)
@@ -494,7 +489,7 @@ def run_client(args: argparse.Namespace, cfg: ResolvedConfig) -> int:
 
     # Wait for the first display config before opening the window so the
     # texture matches the stream.
-    log.info("waiting for display config from %s:%d ...", cfg.host, cfg.port)
+    log.info("waiting for display config ...")
     deadline: float = time.monotonic() + 15.0
     while time.monotonic() < deadline and not stop.is_set():
         with state.lock:
@@ -656,6 +651,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(name)s %(levelname)s: %(message)s",
     )
+    if args.ssh is not None and (args.fake_payload or args.selftest):
+        parser.error("--ssh is only available for live streams")
     if args.fake_payload:
         return run_fake_payload(args)
     try:
@@ -663,7 +660,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     except ValueError as exc:
         raise SystemExit(f"ERROR: bad config: {exc}") from exc
     log.info("connecting to %s:%d as %r (decoder=%s display=%s %s input=%s)",
-             cfg.host, cfg.port, cfg.name, cfg.decoder,
+             "SSH " + args.ssh if args.ssh is not None else cfg.host,
+             cfg.port, cfg.name, cfg.decoder,
              cfg.display or "1920x1080@60 default",
              "fullscreen" if cfg.fullscreen else "windowed",
              "on" if cfg.input_enabled else "off")
